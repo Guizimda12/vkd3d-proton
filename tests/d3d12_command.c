@@ -21,6 +21,8 @@
 
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 #include "d3d12_crosstest.h"
+#include "vkd3d_device_vkd3d_ext.h"
+#include "vkd3d_threads.h"
 
 void test_set_render_targets(void)
 {
@@ -1031,6 +1033,166 @@ void test_texture_resource_barriers(void)
     ID3D12CommandQueue_Release(queue);
     refcount = ID3D12Device_Release(device);
     ok(!refcount, "ID3D12Device has %u references left.\n", refcount);
+}
+
+struct replaced_vtable_thread_context
+{
+    ID3D12Device *device;
+    HRESULT result;
+};
+
+static void *replaced_vtable_thread(void *data)
+{
+    struct replaced_vtable_thread_context *context = data;
+    ID3D12CommandAllocatorVtbl allocator_vtbl;
+    ID3D12CommandAllocator *allocator;
+    ID3D12GraphicsCommandList *list;
+    unsigned int i;
+    HRESULT hr;
+
+    for (i = 0; i < 32; i++)
+    {
+        hr = ID3D12Device_CreateCommandAllocator(context->device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &IID_ID3D12CommandAllocator, (void **)&allocator);
+        if (FAILED(hr))
+            break;
+        allocator_vtbl = *allocator->lpVtbl;
+        allocator->lpVtbl = &allocator_vtbl;
+        hr = ID3D12Device_CreateCommandList(context->device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                allocator, NULL, &IID_ID3D12GraphicsCommandList, (void **)&list);
+        if (SUCCEEDED(hr))
+        {
+            hr = ID3D12GraphicsCommandList_Close(list);
+            if (SUCCEEDED(hr))
+                hr = ID3D12GraphicsCommandList_Reset(list, allocator, NULL);
+            ID3D12GraphicsCommandList_Release(list);
+        }
+        ID3D12CommandAllocator_Release(allocator);
+        if (FAILED(hr))
+            break;
+    }
+    context->result = hr;
+    return NULL;
+}
+
+/* XCL replaces the vtables on the native objects themselves. A distinct object
+ * with the same replacement table must still not be accepted as a native one. */
+void test_replaced_command_object_vtables(void)
+{
+    ID3D12GraphicsCommandList10Vtbl list_vtbl, bundle_vtbl;
+    ID3D12CommandAllocatorVtbl allocator_vtbl, bundle_allocator_vtbl;
+    ID3D12GraphicsCommandList *bundle, *extra_list;
+    ID3D12CommandAllocator *bundle_allocator;
+    ID3D12CommandAllocator foreign_allocator;
+    ID3D12GraphicsCommandList foreign_list;
+    ID3D12CommandList *invalid_lists[2];
+    ID3D12DeviceExt *device_ext;
+    struct replaced_vtable_thread_context thread_context[4];
+    struct test_context context;
+    pthread_t threads[4];
+    unsigned int i, refs, thread_count;
+    HRESULT hr;
+
+    if (!init_test_context(&context, NULL))
+        return;
+    hr = ID3D12Device_QueryInterface(context.device, &IID_ID3D12DeviceExt, (void **)&device_ext);
+    if (FAILED(hr))
+    {
+        skip("Test requires vkd3d-proton.\n");
+        destroy_test_context(&context);
+        return;
+    }
+    ID3D12DeviceExt_Release(device_ext);
+
+    allocator_vtbl = *context.allocator->lpVtbl;
+    context.allocator->lpVtbl = &allocator_vtbl;
+    list_vtbl = *(const ID3D12GraphicsCommandList10Vtbl *)context.list->lpVtbl;
+    context.list->lpVtbl = (ID3D12GraphicsCommandListVtbl *)&list_vtbl;
+    foreign_allocator.lpVtbl = &allocator_vtbl;
+    foreign_list.lpVtbl = (ID3D12GraphicsCommandListVtbl *)&list_vtbl;
+
+    hr = ID3D12GraphicsCommandList_Close(context.list);
+    ok(hr == S_OK, "Failed to close list, hr %#x.\n", (int)hr);
+    refs = get_refcount(context.allocator);
+    hr = ID3D12Device_CreateCommandList(context.device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            context.allocator, NULL, &IID_ID3D12GraphicsCommandList, (void **)&extra_list);
+    ok(hr == S_OK, "Failed to create list with replaced allocator vtable, hr %#x.\n", (int)hr);
+    if (SUCCEEDED(hr))
+    {
+        ID3D12GraphicsCommandList_Close(extra_list);
+        ID3D12GraphicsCommandList_Release(extra_list);
+    }
+    ok(get_refcount(context.allocator) == refs, "Allocator references changed.\n");
+    hr = ID3D12GraphicsCommandList_Reset(context.list, &foreign_allocator, NULL);
+    ok(hr == E_INVALIDARG, "Accepted foreign allocator, hr %#x.\n", (int)hr);
+    hr = ID3D12GraphicsCommandList_Reset(context.list, NULL, NULL);
+    ok(hr == E_INVALIDARG, "Accepted NULL allocator, hr %#x.\n", (int)hr);
+
+    hr = ID3D12Device_CreateCommandAllocator(context.device, D3D12_COMMAND_LIST_TYPE_BUNDLE,
+            &IID_ID3D12CommandAllocator, (void **)&bundle_allocator);
+    assert_that(hr == S_OK, "Failed to create bundle allocator, hr %#x.\n", (int)hr);
+    bundle_allocator_vtbl = *bundle_allocator->lpVtbl;
+    bundle_allocator->lpVtbl = &bundle_allocator_vtbl;
+    hr = ID3D12GraphicsCommandList_Reset(context.list, bundle_allocator, NULL);
+    ok(hr == E_INVALIDARG, "Accepted bundle allocator for direct list, hr %#x.\n", (int)hr);
+    hr = ID3D12GraphicsCommandList_Reset(context.list, context.allocator, NULL);
+    assert_that(hr == S_OK, "Failed to reset direct list, hr %#x.\n", (int)hr);
+
+    hr = ID3D12Device_CreateCommandList(context.device, 0, D3D12_COMMAND_LIST_TYPE_BUNDLE,
+            bundle_allocator, NULL, &IID_ID3D12GraphicsCommandList, (void **)&bundle);
+    assert_that(hr == S_OK, "Failed to create bundle, hr %#x.\n", (int)hr);
+    bundle_vtbl = *(const ID3D12GraphicsCommandList10Vtbl *)bundle->lpVtbl;
+    bundle->lpVtbl = (ID3D12GraphicsCommandListVtbl *)&bundle_vtbl;
+    hr = ID3D12GraphicsCommandList_Close(bundle);
+    ok(hr == S_OK, "Failed to close bundle, hr %#x.\n", (int)hr);
+    hr = ID3D12GraphicsCommandList_Reset(bundle, context.allocator, NULL);
+    ok(hr == E_INVALIDARG, "Accepted direct allocator for bundle, hr %#x.\n", (int)hr);
+    refs = get_refcount(bundle_allocator);
+    hr = ID3D12GraphicsCommandList_Reset(bundle, bundle_allocator, NULL);
+    assert_that(hr == S_OK, "Failed to reset bundle, hr %#x.\n", (int)hr);
+    ok(get_refcount(bundle_allocator) == refs, "Bundle allocator references changed.\n");
+    hr = ID3D12GraphicsCommandList_Reset(bundle, bundle_allocator, NULL);
+    ok(hr == E_FAIL, "Accepted recording bundle reset, hr %#x.\n", (int)hr);
+
+    ID3D12GraphicsCommandList_SetGraphicsRootSignature(bundle, context.root_signature);
+    ID3D12GraphicsCommandList_SetPipelineState(bundle, context.pipeline_state);
+    ID3D12GraphicsCommandList_IASetPrimitiveTopology(bundle, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    hr = ID3D12GraphicsCommandList_Close(bundle);
+    ok(hr == S_OK, "Failed to close bundle, hr %#x.\n", (int)hr);
+
+    ID3D12GraphicsCommandList_OMSetRenderTargets(context.list, 1, &context.rtv, false, NULL);
+    ID3D12GraphicsCommandList_RSSetViewports(context.list, 1, &context.viewport);
+    ID3D12GraphicsCommandList_RSSetScissorRects(context.list, 1, &context.scissor_rect);
+    ID3D12GraphicsCommandList_ExecuteBundle(context.list, &foreign_list);
+    ID3D12GraphicsCommandList_ExecuteBundle(context.list, bundle);
+    ID3D12GraphicsCommandList_DrawInstanced(context.list, 3, 1, 0, 0);
+    transition_resource_state(context.list, context.render_target,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    /* An invalid member must be rejected before submission hazard analysis. */
+    invalid_lists[0] = (ID3D12CommandList *)context.list;
+    invalid_lists[1] = (ID3D12CommandList *)&foreign_list;
+    ID3D12CommandQueue_ExecuteCommandLists(context.queue, 2, invalid_lists);
+    /* The readback executes the replaced direct list and verifies bundle state. */
+    check_sub_resource_uint(context.render_target, 0, context.queue, context.list, 0xff00ff00, 0);
+
+    ID3D12GraphicsCommandList_Release(bundle);
+    ID3D12CommandAllocator_Release(bundle_allocator);
+
+    /* Concurrent creation, lookup and destruction use distinct COM objects. */
+    for (thread_count = 0; thread_count < ARRAY_SIZE(threads); thread_count++)
+    {
+        thread_context[thread_count].device = context.device;
+        thread_context[thread_count].result = E_FAIL;
+        if (pthread_create(&threads[thread_count], NULL, replaced_vtable_thread, &thread_context[thread_count]))
+            break;
+    }
+    ok(thread_count == ARRAY_SIZE(threads), "Created %u threads.\n", thread_count);
+    for (i = 0; i < thread_count; i++)
+    {
+        pthread_join(threads[i], NULL);
+        ok(thread_context[i].result == S_OK, "Thread %u failed, hr %#x.\n", i, (int)thread_context[i].result);
+    }
+    destroy_test_context(&context);
 }
 
 void test_bundle_state_inheritance(void)

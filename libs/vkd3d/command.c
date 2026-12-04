@@ -2690,6 +2690,66 @@ static void d3d12_command_allocator_set_name(struct d3d12_command_allocator *all
     }
 }
 
+/* Registry lookups are only needed when a compatibility layer replaces a vtable.
+ * Entries are embedded in the objects so registration cannot fail. */
+#define VKD3D_COMMAND_OBJECT_BUCKET_COUNT 1024
+static pthread_mutex_t vkd3d_command_object_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct vkd3d_command_object_entry *vkd3d_command_object_buckets[VKD3D_COMMAND_OBJECT_BUCKET_COUNT];
+
+static size_t vkd3d_command_object_bucket(const void *iface)
+{
+    uintptr_t value = (uintptr_t)iface;
+    return ((value >> 4) ^ (value >> 14)) % VKD3D_COMMAND_OBJECT_BUCKET_COUNT;
+}
+
+void vkd3d_command_object_register(struct vkd3d_command_object_entry *entry,
+        const void *iface, enum vkd3d_command_object_type type)
+{
+    size_t bucket = vkd3d_command_object_bucket(iface);
+
+    entry->iface = iface;
+    entry->type = type;
+    pthread_mutex_lock(&vkd3d_command_object_mutex);
+    entry->next = vkd3d_command_object_buckets[bucket];
+    vkd3d_command_object_buckets[bucket] = entry;
+    pthread_mutex_unlock(&vkd3d_command_object_mutex);
+}
+
+void vkd3d_command_object_unregister(struct vkd3d_command_object_entry *entry)
+{
+    struct vkd3d_command_object_entry **cursor;
+    size_t bucket = vkd3d_command_object_bucket(entry->iface);
+
+    pthread_mutex_lock(&vkd3d_command_object_mutex);
+    for (cursor = &vkd3d_command_object_buckets[bucket]; *cursor; cursor = &(*cursor)->next)
+    {
+        if (*cursor == entry)
+        {
+            *cursor = entry->next;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&vkd3d_command_object_mutex);
+}
+
+bool vkd3d_command_object_is_registered(const void *iface, enum vkd3d_command_object_type type)
+{
+    struct vkd3d_command_object_entry *entry;
+    bool found = false;
+
+    pthread_mutex_lock(&vkd3d_command_object_mutex);
+    for (entry = vkd3d_command_object_buckets[vkd3d_command_object_bucket(iface)]; entry; entry = entry->next)
+    {
+        if (entry->iface == iface && entry->type == type)
+        {
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&vkd3d_command_object_mutex);
+    return found;
+}
+
 /* ID3D12CommandAllocator */
 static inline struct d3d12_command_allocator *impl_from_ID3D12CommandAllocator(ID3D12CommandAllocator *iface)
 {
@@ -2774,6 +2834,7 @@ static ULONG d3d12_command_allocator_dec_ref(struct d3d12_command_allocator *all
         struct d3d12_device *device = allocator->device;
         const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
 
+        vkd3d_command_object_unregister(&allocator->registry_entry);
         d3d_destruction_notifier_free(&allocator->destruction_notifier);
         vkd3d_private_store_destroy(&allocator->private_store);
 
@@ -3231,6 +3292,8 @@ HRESULT d3d12_command_allocator_create(struct d3d12_device *device,
 
     TRACE("Created command allocator %p.\n", object);
 
+    vkd3d_command_object_register(&object->registry_entry, &object->ID3D12CommandAllocator_iface,
+            VKD3D_COMMAND_OBJECT_ALLOCATOR);
     *allocator = object;
 
     return S_OK;
@@ -3352,7 +3415,8 @@ static bool d3d12_command_allocator_allocate_query_from_heap_type(struct d3d12_c
 
 static struct d3d12_command_allocator *d3d12_command_allocator_from_iface(ID3D12CommandAllocator *iface)
 {
-    if (!iface || iface->lpVtbl != &d3d12_command_allocator_vtbl)
+    if (!iface || (iface->lpVtbl != &d3d12_command_allocator_vtbl &&
+            !vkd3d_command_object_is_registered(iface, VKD3D_COMMAND_OBJECT_ALLOCATOR)))
         return NULL;
 
     return impl_from_ID3D12CommandAllocator(iface);
@@ -6607,6 +6671,7 @@ ULONG STDMETHODCALLTYPE d3d12_command_list_Release(d3d12_command_list_iface *ifa
     {
         struct d3d12_device *device = list->device;
 
+        vkd3d_command_object_unregister(&list->registry_entry);
         d3d_destruction_notifier_free(&list->destruction_notifier);
         vkd3d_private_store_destroy(&list->private_store);
 
@@ -23463,6 +23528,8 @@ HRESULT d3d12_command_list_create(struct d3d12_device *device,
 
     TRACE("Created command list %p.\n", object);
 
+    vkd3d_command_object_register(&object->registry_entry, &object->ID3D12GraphicsCommandList_iface,
+            VKD3D_COMMAND_OBJECT_LIST);
     *list = object;
 
     return S_OK;
@@ -23489,7 +23556,7 @@ struct d3d12_command_list *d3d12_command_list_from_iface(ID3D12CommandList *ifac
             iface->lpVtbl == (struct ID3D12CommandListVtbl *)&d3d12_command_list_vtbl_embedded_128_16 ||
             iface->lpVtbl == (struct ID3D12CommandListVtbl *)&d3d12_command_list_vtbl_embedded_default;
 
-    if (!is_valid)
+    if (!is_valid && !vkd3d_command_object_is_registered(iface, VKD3D_COMMAND_OBJECT_LIST))
         return NULL;
 
     return CONTAINING_RECORD(iface, struct d3d12_command_list, ID3D12GraphicsCommandList_iface);
@@ -24102,6 +24169,16 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
 
     /* ExecuteCommandLists submission barrier buffer */
     num_command_buffers = command_queue->vkd3d_queue->barrier_command_buffer ? 1 : 0;
+
+    /* Hazard analysis dereferences every list, so validate them first. */
+    for (i = 0; i < command_list_count; i++)
+    {
+        if (!d3d12_command_list_from_iface(command_lists[i]))
+        {
+            WARN("Unsupported command list %p.\n", command_lists[i]);
+            return;
+        }
+    }
 
     hazard_query_resets = vkd3d_submission_has_query_reset_hazard(command_list_count, command_lists);
     indirect_barrier_hoist_index = 0;

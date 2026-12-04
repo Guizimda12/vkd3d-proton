@@ -123,6 +123,7 @@ static ULONG STDMETHODCALLTYPE d3d12_bundle_allocator_Release(ID3D12CommandAlloc
 
     if (!refcount)
     {
+        vkd3d_command_object_unregister(&allocator->registry_entry);
         d3d12_bundle_allocator_free_chunks(allocator);
         d3d_destruction_notifier_free(&allocator->destruction_notifier);
         vkd3d_private_store_destroy(&allocator->private_store);
@@ -232,13 +233,16 @@ HRESULT d3d12_bundle_allocator_create(struct d3d12_device *device,
 
     d3d_destruction_notifier_init(&object->destruction_notifier, (IUnknown*)&object->ID3D12CommandAllocator_iface);
 
+    vkd3d_command_object_register(&object->registry_entry, &object->ID3D12CommandAllocator_iface,
+            VKD3D_COMMAND_OBJECT_BUNDLE_ALLOCATOR);
     *allocator = object;
     return S_OK;
 }
 
 static struct d3d12_bundle_allocator *d3d12_bundle_allocator_from_iface(ID3D12CommandAllocator *iface)
 {
-    if (!iface || iface->lpVtbl != &d3d12_bundle_allocator_vtbl)
+    if (!iface || (iface->lpVtbl != &d3d12_bundle_allocator_vtbl &&
+            !vkd3d_command_object_is_registered(iface, VKD3D_COMMAND_OBJECT_BUNDLE_ALLOCATOR)))
         return NULL;
 
     return impl_from_ID3D12CommandAllocator(iface);
@@ -329,6 +333,7 @@ static ULONG STDMETHODCALLTYPE d3d12_bundle_Release(d3d12_command_list_iface *if
 
     if (!refcount)
     {
+        vkd3d_command_object_unregister(&bundle->registry_entry);
         if (bundle->allocator && bundle->allocator->current_bundle == bundle)
             bundle->allocator->current_bundle = NULL;
 
@@ -1905,6 +1910,8 @@ HRESULT d3d12_bundle_create(struct d3d12_device *device,
 
     d3d_destruction_notifier_init(&object->destruction_notifier, (IUnknown*)&object->ID3D12GraphicsCommandList_iface);
     d3d12_device_add_ref(device);
+    vkd3d_command_object_register(&object->registry_entry, &object->ID3D12GraphicsCommandList_iface,
+            VKD3D_COMMAND_OBJECT_BUNDLE);
     *bundle = object;
     return S_OK;
 }
@@ -1922,7 +1929,8 @@ void d3d12_bundle_execute(struct d3d12_bundle *bundle, d3d12_command_list_iface 
 
 struct d3d12_bundle *d3d12_bundle_from_iface(ID3D12GraphicsCommandList *iface)
 {
-    if (!iface || iface->lpVtbl != (struct ID3D12GraphicsCommandListVtbl *)&d3d12_bundle_vtbl)
+    if (!iface || (iface->lpVtbl != (struct ID3D12GraphicsCommandListVtbl *)&d3d12_bundle_vtbl &&
+            !vkd3d_command_object_is_registered(iface, VKD3D_COMMAND_OBJECT_BUNDLE)))
         return NULL;
 
     return impl_from_ID3D12GraphicsCommandList((d3d12_command_list_iface *)iface);

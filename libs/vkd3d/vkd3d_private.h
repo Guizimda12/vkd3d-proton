@@ -2771,10 +2771,33 @@ struct vkd3d_descriptor_heap_meta_allocation
     uint32_t index;
 };
 
+/* Tracks native command objects even when a compatibility layer replaces their vtables.
+ * The caller must still hold a valid COM reference while using a lookup result. */
+enum vkd3d_command_object_type
+{
+    VKD3D_COMMAND_OBJECT_ALLOCATOR,
+    VKD3D_COMMAND_OBJECT_LIST,
+    VKD3D_COMMAND_OBJECT_BUNDLE_ALLOCATOR,
+    VKD3D_COMMAND_OBJECT_BUNDLE,
+};
+
+struct vkd3d_command_object_entry
+{
+    struct vkd3d_command_object_entry *next;
+    const void *iface;
+    enum vkd3d_command_object_type type;
+};
+
+void vkd3d_command_object_register(struct vkd3d_command_object_entry *entry,
+        const void *iface, enum vkd3d_command_object_type type);
+void vkd3d_command_object_unregister(struct vkd3d_command_object_entry *entry);
+bool vkd3d_command_object_is_registered(const void *iface, enum vkd3d_command_object_type type);
+
 /* ID3D12CommandAllocator */
 struct d3d12_command_allocator
 {
     ID3D12CommandAllocator ID3D12CommandAllocator_iface;
+    struct vkd3d_command_object_entry registry_entry;
     LONG refcount;
     LONG internal_refcount;
 
@@ -3447,6 +3470,7 @@ struct vkd3d_dgc_batch
 struct d3d12_command_list
 {
     d3d12_command_list_iface ID3D12GraphicsCommandList_iface;
+    struct vkd3d_command_object_entry registry_entry;
     d3d12_command_list_vkd3d_ext_iface ID3D12GraphicsCommandListExt_iface;
     LONG refcount;
 
@@ -3679,6 +3703,7 @@ static inline struct vkd3d_pipeline_bindings *d3d12_command_list_get_bindings(
 struct d3d12_bundle_allocator
 {
     ID3D12CommandAllocator ID3D12CommandAllocator_iface;
+    struct vkd3d_command_object_entry registry_entry;
     LONG refcount;
 
     void **chunks;
@@ -3707,6 +3732,7 @@ struct d3d12_bundle_command
 struct d3d12_bundle
 {
     d3d12_command_list_iface ID3D12GraphicsCommandList_iface;
+    struct vkd3d_command_object_entry registry_entry;
     LONG refcount;
 
     bool is_recording;

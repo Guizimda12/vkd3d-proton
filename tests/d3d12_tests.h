@@ -99,6 +99,7 @@ decl_test(test_device_removed_reason);
 decl_test(test_enumerate_meta_commands);
 decl_test(test_map_resource);
 decl_test(test_map_placed_resources);
+decl_test(test_replaced_command_object_vtables);
 decl_test(test_bundle_state_inheritance);
 decl_test(test_shader_instructions);
 decl_test(test_shader_instructions_dxil);
